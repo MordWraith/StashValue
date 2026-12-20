@@ -18,6 +18,9 @@ namespace StashValue
         /// <summary>Draw value labels over inventory items.</summary>
         public bool ShowInventoryOverlay = false;
 
+        /// <summary>Inventory labels only for the backpack grid, not for equipped items.</summary>
+        public bool InventoryBackpackOnly = true;
+
         /// <summary>Draw debug information and boxes.</summary>
         public bool ShowDebugInfo = false;
 
@@ -31,7 +34,7 @@ namespace StashValue
         public int PriceSource = 1; // Default to Poe2Scout
 
         /// <summary>PoE2 league name for price lookups.</summary>
-        public string League = "Runes of Aldur";
+        public string League = "Conquerors of Wraeclast";
 
         /// <summary>Automatic price refresh interval in minutes.</summary>
         public int RefreshIntervalMin = 5;

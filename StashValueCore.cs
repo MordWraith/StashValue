@@ -31,6 +31,9 @@ namespace StashValue
     {
         private object? handleObj;
         private object? uiParentsObj;
+        // UI element -> item pointer (PoE2 1.0: 0x4F8 -> 0x4E0, same as LootValue).
+        private const int UiElementItemAddressOffset = 0x4E0;
+
         private MethodInfo? readUiOffsetMethod;
         private MethodInfo? readStdVectorMethod;
         private MethodInfo? readIntPtrMethod;
@@ -90,6 +93,7 @@ namespace StashValue
             var changed = false;
             changed |= ImGui.Checkbox("Show stash item prices", ref this.Settings.ShowOverlay);
             changed |= ImGui.Checkbox("Show inventory item prices", ref this.Settings.ShowInventoryOverlay);
+            changed |= ImGui.Checkbox("Inventory: backpack only (not equipped items)", ref this.Settings.InventoryBackpackOnly);
             changed |= ImGui.Checkbox("Hide price when hovering item", ref this.Settings.HidePriceOnHover);
 
             var maxThreshold = this.Settings.DisplayCurrency switch
@@ -136,7 +140,7 @@ namespace StashValue
                 changed = true;
             }
 
-            changed |= ImGui.InputText("League", ref this.Settings.League, 64);
+            changed |= this.DrawLeagueSelector();
             changed |= ImGui.SliderInt("Refresh interval (min)", ref this.Settings.RefreshIntervalMin, 1, 120);
 
             if (changed)
@@ -146,8 +150,7 @@ namespace StashValue
 
             if (ImGui.Button("Refresh prices now"))
             {
-                PoeNinjaPriceFetcher.Configure(this.Settings.PriceSource, this.Settings.League ?? string.Empty, this.Settings.RefreshIntervalMin);
-                PoeNinjaPriceFetcher.ForceRefresh(this.DllDirectory, ignoreCooldown: true);
+                this.ApplyPriceSettings();
             }
 
             ImGui.SameLine();
@@ -159,6 +162,107 @@ namespace StashValue
             {
                 var mins = Math.Max(0, (int)(DateTime.UtcNow - PoeNinjaPriceFetcher.LastFetchUtc).TotalMinutes);
                 ImGui.TextColored(new Vector4(0.5f, 0.8f, 0.5f, 1f), $"{PoeNinjaPriceFetcher.LoadedItemCount} items | {mins} min ago");
+            }
+        }
+
+        private int selectedLeagueIndex = -1;
+        private bool leagueChecked;
+
+        private void ApplyPriceSettings()
+        {
+            PoeNinjaPriceFetcher.Configure(this.Settings.PriceSource, this.Settings.League ?? string.Empty, this.Settings.RefreshIntervalMin);
+            PoeNinjaPriceFetcher.ForceRefresh(this.DllDirectory, ignoreCooldown: true);
+        }
+
+        // A saved league that no longer exists (ended league) yields no prices: fall back to the current one.
+        private bool EnsureValidLeague()
+        {
+            var leagues = LeagueProvider.Leagues;
+            if (leagues.Count == 0) return false;
+            if (leagues.Any(l => string.Equals(l, this.Settings.League, StringComparison.OrdinalIgnoreCase))) return false;
+
+            this.Settings.League = string.IsNullOrEmpty(LeagueProvider.CurrentLeague) ? leagues[0] : LeagueProvider.CurrentLeague;
+            this.SaveSettings();
+            this.ApplyPriceSettings();
+            return true;
+        }
+
+        private bool DrawLeagueSelector()
+        {
+            var leagues = LeagueProvider.Leagues;
+            if (leagues.Count == 0)
+            {
+                return ImGui.InputText("League", ref this.Settings.League, 64);
+            }
+
+            this.EnsureValidLeague();
+            if (this.selectedLeagueIndex < 0 || this.selectedLeagueIndex >= leagues.Count ||
+                !string.Equals(leagues[this.selectedLeagueIndex], this.Settings.League, StringComparison.OrdinalIgnoreCase))
+            {
+                this.selectedLeagueIndex = Math.Max(0, leagues.ToList().FindIndex(l => string.Equals(l, this.Settings.League, StringComparison.OrdinalIgnoreCase)));
+            }
+
+            var changed = false;
+            ImGui.SetNextItemWidth(260f);
+            if (ImGui.BeginCombo("League", leagues[this.selectedLeagueIndex]))
+            {
+                for (var i = 0; i < leagues.Count; i++)
+                {
+                    if (ImGui.Selectable(leagues[i], i == this.selectedLeagueIndex) && i != this.selectedLeagueIndex)
+                    {
+                        this.selectedLeagueIndex = i;
+                        this.Settings.League = leagues[i];
+                        this.ApplyPriceSettings();
+                        changed = true;
+                    }
+                }
+
+                ImGui.EndCombo();
+            }
+
+            return changed;
+        }
+
+        private DateTime nextProbeUtc = DateTime.MinValue;
+        private readonly List<string> probeLines = new();
+
+        // Debug aid: which UI-element offset holds the item pointer inside a panel? Tries every 8-byte
+        // offset in a window around the known one and counts the elements that resolve to a real item.
+        private void ProbeItemOffsets(IntPtr panelAddr)
+        {
+            this.probeLines.Clear();
+            if (!this.EnsureReflection() || panelAddr == IntPtr.Zero) return;
+
+            var queue = new Queue<IntPtr>();
+            var visited = new HashSet<IntPtr>();
+            queue.Enqueue(panelAddr);
+            var elements = new List<IntPtr>();
+            var visible = 0;
+            while (queue.Count > 0 && visited.Count < 3000)
+            {
+                var el = queue.Dequeue();
+                if (el == IntPtr.Zero || !visited.Add(el)) continue;
+                if (this.readUiOffsetMethod!.Invoke(this.handleObj, new object[] { el }) is not UiElementBaseOffset off) continue;
+                elements.Add(el);
+                if (UiElementBaseFuncs.IsVisibleChecker(off.Flags)) visible++;
+                if (this.readStdVectorMethod!.Invoke(this.handleObj, new object[] { off.ChildrensPtr }) is IntPtr[] kids)
+                {
+                    foreach (var k in kids) queue.Enqueue(k);
+                }
+            }
+
+            this.probeLines.Add($"Probe: {elements.Count} elements, {visible} visible");
+            for (var offset = 0x4A0; offset <= 0x560; offset += 8)
+            {
+                var hits = 0;
+                foreach (var el in elements)
+                {
+                    if (this.readIntPtrMethod!.Invoke(this.handleObj, new object[] { el + offset }) is not IntPtr p || p == IntPtr.Zero) continue;
+                    var item = ItemModHelper.ReadFreshItem(p);
+                    if (item != null && !string.IsNullOrEmpty(item.Path) && item.Path.StartsWith("Metadata/Items", StringComparison.OrdinalIgnoreCase)) hits++;
+                }
+
+                if (hits > 0) this.probeLines.Add($"  +0x{offset:X}: {hits} items");
             }
         }
 
@@ -174,6 +278,17 @@ namespace StashValue
             else
             {
                 ImGui.Text("GameUi is NULL");
+            }
+
+            if (gameUi != null && gameUi.LeftPanel.IsVisible)
+            {
+                if (DateTime.UtcNow >= this.nextProbeUtc)
+                {
+                    this.nextProbeUtc = DateTime.UtcNow.AddSeconds(3);
+                    try { this.ProbeItemOffsets(gameUi.LeftPanel.Address); } catch (Exception ex) { this.probeLines.Clear(); this.probeLines.Add("Probe failed: " + ex.Message); }
+                }
+
+                foreach (var line in this.probeLines) ImGui.Text(line);
             }
 
             var serverData = Core.States.InGameStateObject.CurrentAreaInstance.ServerDataObject;
@@ -206,6 +321,13 @@ namespace StashValue
         public override void DrawUI()
         {
             if (Core.States.GameCurrentState != GameStateTypes.InGameState) return;
+
+            LeagueProvider.EnsureLoaded();
+            if (!this.leagueChecked && LeagueProvider.Leagues.Count > 0)
+            {
+                this.leagueChecked = true;
+                this.EnsureValidLeague();
+            }
 
             PoeNinjaPriceFetcher.Configure(this.Settings.PriceSource, this.Settings.League ?? string.Empty, this.Settings.RefreshIntervalMin);
             PoeNinjaPriceFetcher.RefreshIfNeeded();
@@ -241,6 +363,11 @@ namespace StashValue
             if (gameUi.RightPanel.IsVisible)
             {
                 rightSlots = this.ScanSlots(gameUi.RightPanel.Address, out rightHovered);
+                if (this.Settings.InventoryBackpackOnly)
+                {
+                    var backpack = this.FindBackpackParent();
+                    if (backpack != IntPtr.Zero) rightSlots.RemoveAll(s => s.Parent != backpack);
+                }
             }
 
             var globalAnyHovered = leftHovered || rightHovered;
@@ -280,10 +407,83 @@ namespace StashValue
             public Vector2 Pos;
             public Vector2 Size;
             public string ValueText;
+            public IntPtr Parent;
+        }
+
+        // Item elements per parent element, and the lowest on-screen Y per parent (all items, priced or not).
+        private readonly Dictionary<IntPtr, (int Count, float MaxY)> parentStats = new();
+
+        // The backpack grid is the parent element that holds the most item elements; equipped items sit in
+        // their own slot elements (one item each). A tie goes to the lowest group on screen (the backpack).
+        private IntPtr FindBackpackParent()
+        {
+            var best = IntPtr.Zero;
+            var bestStat = (Count: 0, MaxY: float.MinValue);
+            foreach (var kv in this.parentStats)
+            {
+                if (kv.Value.Count > bestStat.Count || (kv.Value.Count == bestStat.Count && kv.Value.MaxY > bestStat.MaxY))
+                {
+                    best = kv.Key;
+                    bestStat = kv.Value;
+                }
+            }
+
+            return best;
+        }
+
+        private readonly Dictionary<IntPtr, (IntPtr Parent, bool Valid, Vector2 Pos, Vector2 Size)> ancestorCache = new();
+
+        private (IntPtr Parent, bool Valid, Vector2 Pos, Vector2 Size) GetAncestor(IntPtr el)
+        {
+            if (this.ancestorCache.TryGetValue(el, out var cached)) return cached;
+            var result = (Parent: IntPtr.Zero, Valid: false, Pos: Vector2.Zero, Size: Vector2.Zero);
+            try
+            {
+                if (this.readUiOffsetMethod!.Invoke(this.handleObj, new object[] { el }) is UiElementBaseOffset off)
+                {
+                    result.Parent = off.ParentPtr;
+                    var ui = PluginUiElementReflection.CreateUiElement(el, this.uiParentsObj!);
+                    if (ui != null)
+                    {
+                        result.Pos = (Vector2)PluginUiElementReflection.UiElementPositionProperty!.GetValue(ui)!;
+                        result.Size = (Vector2)PluginUiElementReflection.UiElementSizeProperty!.GetValue(ui)!;
+                        result.Valid = result.Size.X > 1f && result.Size.Y > 1f;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            this.ancestorCache[el] = result;
+            return result;
+        }
+
+        // Scrolled-out stash items still exist as UI elements. They lie outside the scroll area, so the
+        // item's centre is outside one of its ancestors' rectangles.
+        private bool IsClippedByAncestor(IntPtr parent, Vector2 pos, Vector2 size)
+        {
+            var centre = pos + size * 0.5f;
+            var cur = parent;
+            for (var depth = 0; depth < 10 && cur != IntPtr.Zero; depth++)
+            {
+                var a = this.GetAncestor(cur);
+                if (a.Valid &&
+                    (centre.X < a.Pos.X || centre.X > a.Pos.X + a.Size.X || centre.Y < a.Pos.Y || centre.Y > a.Pos.Y + a.Size.Y))
+                {
+                    return true;
+                }
+
+                cur = a.Parent;
+            }
+
+            return false;
         }
 
         private List<SlotInfo> ScanSlots(IntPtr panelAddr, out bool panelHovered)
         {
+            this.ancestorCache.Clear();
+            this.parentStats.Clear();
             panelHovered = false;
             var slots = new List<SlotInfo>();
             if (panelAddr == IntPtr.Zero) return slots;
@@ -294,6 +494,18 @@ namespace StashValue
 
             this.uiParentsObj ??= PluginUiElementReflection.CreateParents();
             if (this.uiParentsObj == null) return slots;
+
+            // Our own parent cache is not refreshed by GameHelper. Without this, parents keep the position
+            // from when they were first read, so scrolling the stash shifts every label.
+            try
+            {
+                PluginUiElementReflection.UiElementParentsType?
+                    .GetMethod("UpdateAllParentsParallel", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?
+                    .Invoke(this.uiParentsObj, null);
+            }
+            catch
+            {
+            }
 
             var mousePos = ImGui.GetIO().MousePos;
 
@@ -311,7 +523,7 @@ namespace StashValue
                 }
 
                 // Check if it's an item slot UI element
-                var ptrObj = this.readIntPtrMethod!.Invoke(this.handleObj, new object[] { el + 0x4F8 });
+                var ptrObj = this.readIntPtrMethod!.Invoke(this.handleObj, new object[] { el + UiElementItemAddressOffset });
                 var ptr = ptrObj is IntPtr intPtr ? intPtr : IntPtr.Zero;
                 if (ptr == IntPtr.Zero) continue;
 
@@ -329,7 +541,7 @@ namespace StashValue
                     {
                         var pos = (Vector2)PluginUiElementReflection.UiElementPositionProperty!.GetValue(uiElement)!;
                         var size = (Vector2)PluginUiElementReflection.UiElementSizeProperty!.GetValue(uiElement)!;
-                        if (pos != Vector2.Zero && size.X > 0f)
+                        if (pos != Vector2.Zero && size.X > 0f && !this.IsClippedByAncestor(off.ParentPtr, pos, size))
                         {
                             // Trigger hover check if mouse is on this item slot (even if below threshold, since it has a tooltip)
                             if (mousePos.X >= pos.X && mousePos.X <= pos.X + size.X &&
@@ -338,10 +550,18 @@ namespace StashValue
                                 panelHovered = true;
                             }
 
+                            this.parentStats.TryGetValue(off.ParentPtr, out var stat);
+                            this.parentStats[off.ParentPtr] = (stat.Count + 1, Math.Max(stat.Count == 0 ? float.MinValue : stat.MaxY, pos.Y));
+
                             // Cache the display price text if it passes pricing threshold
                             if (this.TryPriceItem(item, out var valueText))
                             {
-                                slots.Add(new SlotInfo { El = el, Ptr = ptr, Pos = pos, Size = size, ValueText = valueText });
+                                slots.Add(new SlotInfo { El = el, Ptr = ptr, Pos = pos, Size = size, ValueText = valueText, Parent = off.ParentPtr });
+                            }
+                            else if (this.Settings.ShowDebugInfo)
+                            {
+                                // Debug view: also box items that have no price, so unpriced slots are visible.
+                                slots.Add(new SlotInfo { El = el, Ptr = ptr, Pos = pos, Size = size, ValueText = string.Empty, Parent = off.ParentPtr });
                             }
                         }
                     }

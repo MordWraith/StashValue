@@ -15,40 +15,24 @@
 
 | Attribute | Detail |
 |---|---|
-| **Game** | Path of Exile 2 (0.5.x+) |
-| **GameHelper** | MordWraith Fork (.NET 10.0-windows) |
+| **Game** | Path of Exile 2 (1.0) |
+| **GameHelper** | Gordin 3.0.9+ / MordWraith Fork (.NET 10.0-windows) |
 | **Tag** | `community`, `wip` |
 
-## Install & Build
+## Install
 
-### Option A: Using Pre-compiled Release (Recommended)
-1. Download `StashValue.dll` from the [Releases](https://github.com/zx0CF1/StashValue/releases) section.
-2. Create a folder named `StashValue` inside your GameHelper `Plugins/` directory.
-3. Place the downloaded `StashValue.dll` inside that folder:
-   ```
-   <GameHelper>\
-     Plugins\
-       StashValue\
-         StashValue.dll
-   ```
-4. Launch GameHelper and enable **StashValue** in the plugins tab.
+**Recommended (GameHelper plugin updater, Gordin 3.0.9+):** open GameHelper > Settings > Plugins > **Add from GitHub** and enter `MordWraith/StashValue`. The updater installs the latest release and keeps it up to date.
 
-### Option B: Build from Source
-If you prefer to compile the plugin yourself:
-1. Clone or download this repository directly into the `Plugins/` folder of your GameHelper codebase:
-   ```
-   <GameHelper>\
-     GameHelper\
-       GameHelper.csproj
-     Plugins\
-       StashValue\           ← Clone this repository here
-         StashValue.csproj
-   ```
-2. Open the main GameHelper solution (`GameOverlay.sln`) in Visual Studio, Rider, or compile via .NET CLI:
-   ```powershell
-   dotnet build -c Release
-   ```
-3. The `.csproj` is configured to automatically copy the compiled `StashValue.dll` into the local GameHelper build directory.
+**Build from source:** clone this repository into `Plugins\StashValueByZx0` of a GameHelper checkout and run `dotnet build -c Release`. The build writes `bin/PluginRelease/StashValueByZx0.zip` and `plugin.json`; attach both to a GitHub release tagged `v<Version>`.
+
+## Changes in this fork (1.2.0)
+
+- Works with PoE2 1.0 again: the item pointer of UI elements moved (`+0x4F8` -> `+0x4E0`).
+- poe2scout moved to `api.poe2scout.com`; the league is now picked from poe2scout's league list and an ended league falls back to the current one.
+- Stash labels stay on their items while scrolling and items scrolled out of view get no label.
+- Option to price only the inventory backpack, not equipped items.
+- Debug view boxes unpriced items too and shows an offset probe for the stash panel.
+- Packaged for the GameHelper plugin updater (version, `plugin.json`, release ZIP).
 
 ## Configuration & Saving
 
